@@ -1,0 +1,266 @@
+#!/bin/bash
+# Queens Domain.app launcher: runs the Windows (GOG) build of Queen's Domain through Wine on Apple Silicon.
+# Hold Option while launching to pick a graphics backend for this run.
+# Settings: ~/Library/Application Support/Queens Domain/config.sh
+set -u
+
+APP_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+APP_CONTENTS="$APP_ROOT/Contents"
+RES="$APP_CONTENTS/Resources"
+DATA="$HOME/Library/Application Support/Queens Domain"
+LOGDIR="$HOME/Library/Logs/Queens Domain"
+CONFIG="$DATA/config.sh"
+GAME_DIR="$DATA/game"            # shared install, visible as D:\ in every prefix
+SAVED_DIR="$DATA/Saved"          # shared Unreal "Saved" folder (settings + saves)
+SAVES_LINK="$HOME/Documents/Queens Domain Saves"
+GAME_EXE_NAME="QueensDomain-Win64-Shipping.exe"
+SETUP_VERSION=1                  # bump to re-run prefix setup on existing installs
+
+mkdir -p "$DATA" "$LOGDIR" "$GAME_DIR" "$SAVED_DIR"
+LOG="$LOGDIR/launch-$(date +%Y%m%d-%H%M%S).log"
+ls -t "$LOGDIR"/launch-*.log 2>/dev/null | tail -n +11 | xargs -I{} rm -f "{}"   # keep 10 logs
+exec > >(tee -a "$LOG") 2>&1
+echo "[launcher] $(date)  app=$APP_CONTENTS  macOS $(sw_vers -productVersion) $(uname -m)"
+
+dialog() { /usr/bin/osascript -e "display dialog \"$1\" with title \"Queens Domain\" buttons {\"OK\"} default button 1 with icon caution" >/dev/null 2>&1; }
+notify() { /usr/bin/osascript -e "display notification \"$1\" with title \"Queens Domain\"" >/dev/null 2>&1; }
+
+# ---------- requirements ----------
+if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" != 1 ]; then
+  dialog "Queens Domain for Mac needs a Mac with Apple silicon (M1 or later)."; exit 1
+fi
+if ! /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
+  dialog "Rosetta 2 is required. Open Terminal and run:\n\nsoftwareupdate --install-rosetta --agree-to-license\n\nThen launch Queens Domain again."; exit 1
+fi
+
+# ---------- settings ----------
+if [ ! -f "$CONFIG" ]; then
+  cat > "$CONFIG" <<'EOF'
+# Queens Domain for Mac: settings (bash syntax). Delete this file to restore defaults.
+
+# Graphics backend:
+#   dxmt          DirectX 11 -> Metal via DXMT (Wine 10). Recommended.
+#   d3dmetal-dx11 DirectX 11 -> Metal via Apple D3DMetal (only if you added the GPTK runtime yourself)
+#   d3dmetal-dx12 DirectX 12 -> Metal via Apple D3DMetal (only if you added the GPTK runtime yourself)
+BACKEND="dxmt"
+
+# Show Apple's Metal performance HUD (fps, frame time, memory): 1 = on
+METAL_HUD=0
+
+# Fullscreen (1) or a window (0)
+FULLSCREEN=0
+
+# Window size in pixels when FULLSCREEN=0. Empty = 80% of your screen width, 16:9.
+WINDOW_SIZE=""
+
+# Use the full Retina resolution (1) or the scaled desktop resolution (0, faster)
+RETINA=1
+
+# Extra command-line arguments for the game
+EXTRA_ARGS=""
+EOF
+fi
+BACKEND=dxmt METAL_HUD=0 FULLSCREEN=0 WINDOW_SIZE="" RETINA=1 EXTRA_ARGS=""
+# shellcheck source=/dev/null
+. "$CONFIG"
+# One-off overrides from the environment (used by bench.sh and testing)
+BACKEND="${QD_BACKEND:-$BACKEND}"; METAL_HUD="${QD_METAL_HUD:-$METAL_HUD}"
+FULLSCREEN="${QD_FULLSCREEN:-$FULLSCREEN}"; RETINA="${QD_RETINA:-$RETINA}"
+EXTRA_ARGS="${QD_EXTRA_ARGS:-$EXTRA_ARGS}"; WINDOW_SIZE="${QD_WINDOW_SIZE:-$WINDOW_SIZE}"
+
+# ---------- backend -> runtime/prefix ----------
+runtime_for() {
+  case "$1" in
+    dxmt)                        echo "$RES/wine-dxmt" ;;
+    d3dmetal-dx11|d3dmetal-dx12) echo "$RES/wine" ;;
+  esac
+}
+# Option key held -> one-off picker among the installed backends
+mods=$(/usr/bin/osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSEvent.modifierFlags' 2>/dev/null || echo 0)
+if [ -z "${QD_BACKEND:-}" ] && [ $(( ${mods:-0} & 524288 )) -ne 0 ]; then
+  avail=""
+  for b in dxmt d3dmetal-dx11 d3dmetal-dx12; do [ -d "$(runtime_for $b)" ] && avail="$avail, \"$b\""; done
+  pick=$(/usr/bin/osascript -e "choose from list {${avail#, }} with title \"Queens Domain\" with prompt \"Graphics backend for this launch:\" default items {\"$BACKEND\"}" 2>/dev/null)
+  [ -n "$pick" ] && [ "$pick" != "false" ] && BACKEND="$pick"
+fi
+case "$BACKEND" in
+  dxmt)          PREFIX="$DATA/prefix-dxmt"; RHI="-dx11" ;;
+  d3dmetal-dx11) PREFIX="$DATA/prefix";      RHI="-dx11" ;;
+  d3dmetal-dx12) PREFIX="$DATA/prefix";      RHI="-dx12" ;;
+  *) dialog "Unknown BACKEND '$BACKEND' in config.sh"; exit 1 ;;
+esac
+WINE_ROOT="$(runtime_for "$BACKEND")"
+if [ ! -d "$WINE_ROOT" ]; then
+  dialog "The runtime for backend '$BACKEND' is not installed in this app. Set BACKEND=\\\"dxmt\\\" in:\n$CONFIG"; exit 1
+fi
+WINE="$WINE_ROOT/bin/wine64"; [ -x "$WINE" ] || WINE="$WINE_ROOT/bin/wine"
+WINESERVER="$WINE_ROOT/bin/wineserver"
+export WINEPREFIX="$PREFIX" WINEDEBUG="${WINEDEBUG:--all}" WINEESYNC=1 WINEMSYNC=1
+export PATH="$WINE_ROOT/bin:$PATH"
+export MTL_HUD_ENABLED="$METAL_HUD"
+[ "$BACKEND" = dxmt ] && export DXMT_LOG_PATH="$LOGDIR"
+echo "[launcher] backend=$BACKEND wine=$WINE prefix=$PREFIX"
+
+# ---------- prefix setup (first run, or after a SETUP_VERSION bump) ----------
+setup_prefix() {
+  notify "Setting up Windows compatibility layer (first launch only, about a minute)…"
+  if [ ! -f "$PREFIX/system.reg" ]; then
+    echo "[launcher] creating prefix"
+    "$WINE" wineboot --init; "$WINESERVER" -w
+  fi
+  local exe='HKCU\Software\Wine\AppDefaults\QueensDomain-Win64-Shipping.exe'
+  # Startup hang fix: the game stalls on winegstreamer critical sections; it does not need it.
+  "$WINE" reg add "$exe\\DllOverrides" /v winegstreamer /d "" /f
+  # Smooth mouse-wheel input
+  "$WINE" reg add "$exe\\Mac Driver" /v UsePreciseScrolling /d N /f
+  if [ "$BACKEND" = dxmt ]; then
+    # DXMT is installed in the runtime as Wine builtin DLLs
+    for d in d3d11 dxgi d3d10core; do "$WINE" reg add 'HKCU\Software\Wine\DllOverrides' /v $d /d builtin /f; done
+    cp "$WINE_ROOT/lib/wine/x86_64-windows/winemetal.dll" "$PREFIX/drive_c/windows/system32/winemetal.dll"
+    [ -d "$PREFIX/drive_c/windows/syswow64" ] && cp "$WINE_ROOT/lib/wine/i386-windows/winemetal.dll" "$PREFIX/drive_c/windows/syswow64/winemetal.dll"
+  fi
+  "$WINESERVER" -w
+  touch "$PREFIX/.qd-setup-v$SETUP_VERSION"
+}
+[ -f "$PREFIX/.qd-setup-v$SETUP_VERSION" ] || setup_prefix || true
+[ -f "$PREFIX/system.reg" ] || { dialog "Could not create the Wine prefix. See the log:\n$LOG"; exit 1; }
+
+# D: -> shared game folder
+ln -sfn "$GAME_DIR" "$PREFIX/dosdevices/d:"
+
+# Retina on/off (Wine Mac driver)
+"$WINE" reg add 'HKCU\Software\Wine\Mac Driver' /v RetinaMode /d "$([ "$RETINA" = 1 ] && echo y || echo n)" /f >/dev/null 2>&1
+
+# Shared Unreal Saved folder: <prefix>/users/<user>/AppData/Local/QueensDomain/Saved -> $SAVED_DIR
+for u in "$PREFIX"/drive_c/users/*; do
+  [ "$(basename "$u")" = Public ] && continue
+  ue="$u/AppData/Local/QueensDomain"
+  mkdir -p "$ue"
+  if [ -d "$ue/Saved" ] && [ ! -L "$ue/Saved" ]; then
+    ditto "$ue/Saved" "$SAVED_DIR" && rm -rf "$ue/Saved"   # migrate anything written before linking
+  fi
+  ln -sfn "$SAVED_DIR" "$ue/Saved"
+done
+mkdir -p "$SAVED_DIR/SaveGames"
+[ -e "$SAVES_LINK" ] || ln -s "$SAVED_DIR/SaveGames" "$SAVES_LINK"
+
+# ---------- find or install the game ----------
+find_game() { find "$GAME_DIR" -name "$GAME_EXE_NAME" -path "*Binaries/Win64*" 2>/dev/null | head -1; }
+EXE="${QD_EXE:-$(find_game)}"   # QD_EXE: run another exe instead (testing)
+if [ -z "$EXE" ]; then
+  choice=$(/usr/bin/osascript -e 'button returned of (display dialog "Queen'"'"'s Domain is not installed in this app yet.\n\nChoose the GOG offline installer (setup_queens_domain_….exe), or a folder that already contains the Windows game (the one with QueensDomain.exe)." with title "Queens Domain" buttons {"Cancel", "Game Folder…", "GOG Installer…"} default button 3)' 2>/dev/null)
+  case "$choice" in
+    "GOG Installer…")
+      inst=$(/usr/bin/osascript -e 'POSIX path of (choose file with prompt "Choose the GOG offline installer (setup_queens_domain_….exe):" of type {"exe"})' 2>/dev/null)
+      [ -z "$inst" ] && exit 0
+      echo "[launcher] installing from $inst"
+      notify "Installing Queen's Domain… this takes a few minutes."
+      # GOG installers are Inno Setup: silent install straight into the shared D:\ folder
+      "$WINE" "$inst" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOICONS "/DIR=D:\\Queens Domain"
+      "$WINESERVER" -w ;;
+    "Game Folder…")
+      src=$(/usr/bin/osascript -e 'POSIX path of (choose folder with prompt "Choose the Queen'"'"'s Domain game folder (contains QueensDomain.exe):")' 2>/dev/null)
+      [ -z "$src" ] && exit 0
+      src="${src%/}"
+      if [ -z "$(find "$src" -maxdepth 4 -name "$GAME_EXE_NAME" 2>/dev/null | head -1)" ]; then
+        dialog "That folder does not contain $GAME_EXE_NAME."; exit 1
+      fi
+      echo "[launcher] copying game from $src"
+      notify "Copying the game files…"
+      mkdir -p "$GAME_DIR/Queens Domain"
+      # clone on APFS (no extra disk space when on the same volume), plain copy otherwise
+      cp -Rc "$src/." "$GAME_DIR/Queens Domain/" 2>/dev/null || ditto "$src" "$GAME_DIR/Queens Domain" ;;
+    *) exit 0 ;;
+  esac
+  EXE="$(find_game)"
+  [ -z "$EXE" ] && { dialog "Install did not produce $GAME_EXE_NAME. See the log:\n$LOG"; exit 1; }
+fi
+echo "[launcher] game=$EXE"
+GAME_ROOT="$(cd "$(dirname "$EXE")/../../.." && pwd)"
+
+# ---------- Visual C++ runtime (once per prefix, from the game's own Unreal prerequisites) ----------
+if [ ! -f "$PREFIX/.qd-vcrun" ] && [ -z "${QD_EXE:-}" ]; then
+  prereq="$GAME_ROOT/Engine/Extras/Redist/en-us/UE4PrereqSetup_x64.exe"
+  if [ -f "$prereq" ]; then
+    echo "[launcher] installing Unreal prerequisites (VC++ runtime)"
+    notify "Installing the Visual C++ runtime (first launch only)…"
+    /usr/bin/perl -e 'alarm 600; exec @ARGV' "$WINE" "$prereq" /quiet /norestart; echo "[launcher] prereq exit $?"
+    "$WINESERVER" -w
+  fi
+  # Prefer Microsoft's DLLs over Wine's builtins where installed (winetricks vcrun2022 behaviour)
+  for d in concrt140 msvcp140 msvcp140_1 msvcp140_2 msvcp140_atomic_wait msvcp140_codecvt_ids vcamp140 vccorlib140 vcomp140 vcruntime140 vcruntime140_1; do
+    "$WINE" reg add 'HKCU\Software\Wine\DllOverrides' /v $d /d native,builtin /f >/dev/null 2>&1
+  done
+  touch "$PREFIX/.qd-vcrun"
+fi
+
+# ---------- app icon: use the installed game's own icon (once) ----------
+if [ ! -f "$DATA/.icon-set" ] && [ -x "$RES/bin/peicon" ] && [ -f "$GAME_ROOT/QueensDomain.exe" ]; then
+  t="$(mktemp -d)"
+  if "$RES/bin/peicon" "$GAME_ROOT/QueensDomain.exe" "$t/icon.png" 2>/dev/null; then
+    mkdir -p "$t/AppIcon.iconset"
+    for s in 16 32 128 256 512; do
+      sips -z $s $s "$t/icon.png" --out "$t/AppIcon.iconset/icon_${s}x${s}.png" >/dev/null
+      sips -z $((s*2)) $((s*2)) "$t/icon.png" --out "$t/AppIcon.iconset/icon_${s}x${s}@2x.png" >/dev/null
+    done
+    if iconutil -c icns -o "$t/AppIcon.icns" "$t/AppIcon.iconset" 2>/dev/null && cp "$t/AppIcon.icns" "$RES/AppIcon.icns" 2>/dev/null; then
+      touch "$APP_ROOT"
+      /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_ROOT" >/dev/null 2>&1
+      touch "$DATA/.icon-set"; echo "[launcher] app icon set from game"
+    fi
+  fi
+  rm -rf "$t"
+fi
+
+# ---------- window mode ----------
+# The game ignores -windowed and resets GameUserSettings when it has no Version key, so pin the
+# mode in the ini before every launch. FullscreenMode: 0 fullscreen, 1 borderless, 2 windowed.
+if [ -z "$WINDOW_SIZE" ]; then
+  # 80% of the main screen width at 16:9, in the units Wine uses (pixels with Retina on, points off)
+  WINDOW_SIZE=$(/usr/bin/osascript -l JavaScript -e "ObjC.import('AppKit'); var s = \$.NSScreen.mainScreen; var k = ${RETINA} == 1 ? s.backingScaleFactor : 1; var w = Math.round(s.frame.size.width * k * 0.8 / 16) * 16; w + 'x' + Math.round(w * 9 / 16)" 2>/dev/null)
+  [ -n "$WINDOW_SIZE" ] || WINDOW_SIZE=1920x1080
+fi
+WIN_W="${WINDOW_SIZE%x*}" WIN_H="${WINDOW_SIZE#*x}"
+GUS="$SAVED_DIR/Config/WindowsNoEditor/GameUserSettings.ini"
+mkdir -p "$(dirname "$GUS")"; touch "$GUS"
+if [ "$FULLSCREEN" = 1 ]; then fsm=1; else fsm=2; fi
+/usr/bin/perl -0pi -e 's/\n*\[\/Script\/Engine\.GameUserSettings\][^\[]*//s' "$GUS"
+cat >> "$GUS" <<EOF
+
+[/Script/Engine.GameUserSettings]
+Version=5
+FullscreenMode=$fsm
+LastConfirmedFullscreenMode=$fsm
+PreferredFullscreenMode=$fsm
+ResolutionSizeX=$WIN_W
+ResolutionSizeY=$WIN_H
+LastUserConfirmedResolutionSizeX=$WIN_W
+LastUserConfirmedResolutionSizeY=$WIN_H
+WindowPosX=-1
+WindowPosY=-1
+EOF
+
+# ---------- launch ----------
+ARGS=("$RHI")
+if [ "$FULLSCREEN" = 1 ]; then ARGS+=("-fullscreen"); else ARGS+=("-windowed" "-ResX=$WIN_W" "-ResY=$WIN_H"); fi
+# shellcheck disable=SC2206
+[ -n "$EXTRA_ARGS" ] && ARGS+=($EXTRA_ARGS)
+cd "$(dirname "$EXE")" || exit 1
+echo "[launcher] exec: $(basename "$EXE") ${ARGS[*]}"
+"$WINE" "$EXE" "${ARGS[@]}" &
+gpid=$!
+# Watchdog: Wine (seen with DXMT) can occasionally hang after the game has quit, leaving the app
+# stuck in the Dock. Once a game window has appeared, if no Wine window exists for 20s while the
+# process is still alive, force the prefix down.
+seen=0 gone=0
+while kill -0 "$gpid" 2>/dev/null; do
+  sleep 2
+  if "$RES/bin/winid" >/dev/null 2>&1; then seen=1 gone=0
+  elif [ "$seen" = 1 ]; then gone=$((gone + 2))
+    if [ "$gone" -ge 20 ]; then echo "[launcher] window gone 20s but process alive: forcing shutdown"; "$WINESERVER" -k; break; fi
+  fi
+done
+wait "$gpid"; rc=$?
+/usr/bin/perl -e 'alarm 30; exec @ARGV' "$WINESERVER" -w || { echo "[launcher] wineserver did not exit in 30s: killing"; "$WINESERVER" -k; }
+echo "[launcher] exit code $rc"
+exit 0

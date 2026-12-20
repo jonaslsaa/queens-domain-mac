@@ -1,0 +1,9 @@
+dist/
+bench/results/
+tools/winid
+tools/peicon
+tools/makeicon
+tests/*.exe
+tests/*.log
+.DS_Store
+HANDOFF.md
