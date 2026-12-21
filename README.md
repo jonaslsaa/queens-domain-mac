@@ -1,6 +1,6 @@
 # Queen's Domain for Mac
 
-Play the Windows (GOG) version of **Queen's Domain** on an Apple silicon Mac as an ordinary Mac app. It runs through Wine 10 and DXMT, which translates DirectX 11 to Metal.
+Play the Windows version of **Queen's Domain** on an Apple silicon Mac as an ordinary Mac app. It runs through Wine 10 and DXMT, which translates DirectX 11 to Metal.
 
 - Opens in a window (80% of your screen) at full Retina resolution, or fullscreen if you prefer
 - Saves are in a normal folder, `~/Documents/Queens Domain Saves`
@@ -8,15 +8,15 @@ Play the Windows (GOG) version of **Queen's Domain** on an Apple silicon Mac as 
 - Controllers work through SDL (an Xbox controller is confirmed by community reports)
 - Includes the community fixes for the startup hang and for mouse-wheel jitter
 
-> This is an unofficial community project. It is not affiliated with or endorsed by the game's developers or GOG.
-> **No game files are included**: you need your own copy of Queen's Domain from [GOG](https://www.gog.com/).
+> This is an unofficial community project. It is not affiliated with or endorsed by the game's developers.
+> **No game files are included**: you need your own copy of Queen's Domain.
 
 ## Requirements
 
 - A Mac with Apple silicon (M1 or later). It was tested on an M1 Pro running macOS 27.
 - Rosetta 2. The installer offers to install it if it's missing.
 - About 4 GB of free disk space: 1 GB for the runtime and 2 GB for the game.
-- Queen's Domain from GOG: the offline installer (`setup_queens_domain_….exe`) or an already-installed Windows game folder.
+- Queen's Domain: the offline installer (`setup_queens_domain_….exe`) or an already-installed Windows game folder.
 
 ## Install
 
@@ -39,7 +39,7 @@ To update later, run the same command again. Your settings and saves are kept.
 ## First launch
 
 1. Open **Queens Domain** from `~/Applications`, Launchpad or Spotlight.
-2. Choose **GOG Installer…** and pick `setup_queens_domain_….exe`. If you already have the Windows game files, choose **Game Folder…** and pick the folder that contains `QueensDomain.exe`.
+2. Choose **Installer…** and pick `setup_queens_domain_….exe`. If you already have the Windows game files, choose **Game Folder…** and pick the folder that contains `QueensDomain.exe`.
 3. The app installs the game and the Visual C++ runtime, which takes a few minutes on first launch only. The game then starts.
 
 Later launches go straight into the game.
@@ -95,7 +95,7 @@ Back up `~/Library/Application Support/Queens Domain/Saved/SaveGames` first if y
    - applies the game-specific fixes: `winegstreamer` is disabled for the game exe (startup hang) and `UsePreciseScrolling=N` (wheel jitter);
    - registers DXMT's DLLs;
 2. maps the shared game folder as drive `D:` and links Unreal's `Saved` folder to a Mac folder;
-3. installs the game from the GOG installer (Inno Setup, run silently) or copies an existing game folder;
+3. installs the game from the installer (Inno Setup, run silently) or copies an existing game folder;
 4. installs the Visual C++ runtime from the game's own `UE4PrereqSetup_x64.exe`;
 5. pins windowed or fullscreen mode in `GameUserSettings.ini`, because the game ignores `-windowed`;
 6. starts `QueensDomain-Win64-Shipping.exe -dx11`, with a watchdog that cleans up if Wine hangs after the game quits.
